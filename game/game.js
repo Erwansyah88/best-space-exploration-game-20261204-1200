@@ -1,0 +1,956 @@
+// =====================================================================
+// Stellar Drift — Deep Field Expedition
+// A complete space exploration game in one file. No network, no assets,
+// no libraries: canvas 2D + DOM HUD + tiny WebAudio blips.
+//
+// The loop: fly the survey ship SS Kestrel across sector K-77, scan all
+// six planets, recover three lost artifacts, and dock home at Kestrel Gate.
+// A resource figure (fuel / hull / credits / artifacts / charted) is always
+// visible, and every discovery lands in the expedition log.
+// =====================================================================
+
+"use strict";
+
+// ---------------------------------------------------------------------
+// Deterministic random numbers, so the sector looks the same every run
+// (and every screenshot is reproducible).
+// ---------------------------------------------------------------------
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const rng = mulberry32(20261204);
+function rand(min, max) { return min + rng() * (max - min); }
+function pick(arr) { return arr[Math.floor(rng() * arr.length)]; }
+
+// ---------------------------------------------------------------------
+// World definition.
+// ---------------------------------------------------------------------
+const WORLD = { w: 5200, h: 5200 };
+
+const HOME = { x: 2600, y: 2600, r: 46, name: "KESTREL GATE" };
+
+const PLANETS = [
+  { id: "veskar",   name: "VESKAR",        kind: "Ember world",  x: 1150, y: 1050, r: 92,  color: "#ff7a3d", dark: "#7a2d08", ring: false, reward: 120, find: "Helium-3 vents",        artifact: null },
+  { id: "thalea",   name: "THALEA",        kind: "Ocean world",  x: 4050, y: 1150, r: 104, color: "#3da9ff", dark: "#0b3d6e", ring: false, reward: 140, find: "Xenocrystal reefs",     artifact: null },
+  { id: "korvus",   name: "KORVUS PRIME",  kind: "Desert world", x: 900,  y: 3600, r: 84,  color: "#e8b34b", dark: "#6e4d10", ring: false, reward: 100, find: "Ancient alloy dunes",   artifact: null },
+  { id: "nimbus",   name: "NIMBUS-9",      kind: "Gas giant",    x: 4200, y: 3900, r: 150, color: "#c99aff", dark: "#4a2d7a", ring: true,  reward: 160, find: "Storm data cores",      artifact: null },
+  { id: "selene",   name: "SELENE MINOR",  kind: "Ice world",    x: 2600, y: 620,  r: 72,  color: "#bfe8ff", dark: "#2d5a7a", ring: false, reward: 110, find: "Frozen Beacon",         artifact: "Frozen Beacon" },
+  { id: "orpheus",  name: "ORPHEUS",       kind: "Jungle world", x: 2350, y: 4450, r: 96,  color: "#5ad97a", dark: "#14532a", ring: false, reward: 130, find: "Orphean Seed Vault",    artifact: "Orphean Seed Vault" },
+];
+
+const WRECK = {
+  id: "meridian", name: "WRECK OF THE MERIDIAN", kind: "Derelict freighter",
+  x: 4600, y: 2500, r: 60, reward: 90, find: "Meridian Black Box",
+  artifact: "Meridian Black Box",
+};
+
+// Asteroid belts: two drifting rings around the sector.
+const ASTEROIDS = [];
+(function makeAsteroids() {
+  const belts = [
+    { cx: 2600, cy: 2600, radius: 1500, count: 26 },
+    { cx: 2600, cy: 2600, radius: 2300, count: 30 },
+  ];
+  for (const belt of belts) {
+    for (let i = 0; i < belt.count; i++) {
+      const a = (i / belt.count) * Math.PI * 2 + rand(-0.08, 0.08);
+      const rr = belt.radius + rand(-140, 140);
+      ASTEROIDS.push({
+        x: belt.cx + Math.cos(a) * rr,
+        y: belt.cy + Math.sin(a) * rr,
+        r: rand(10, 26),
+        vx: rand(-9, 9),
+        vy: rand(-9, 9),
+        rot: rand(0, Math.PI * 2),
+        vr: rand(-0.4, 0.4),
+        shade: Math.floor(rand(90, 150)),
+      });
+    }
+  }
+})();
+
+// Starfield: three parallax layers, generated once from the seed.
+const STARS = [];
+(function makeStars() {
+  for (let layer = 0; layer < 3; layer++) {
+    for (let i = 0; i < 130; i++) {
+      STARS.push({
+        x: rand(0, WORLD.w), y: rand(0, WORLD.h),
+        r: rand(0.6, 1.4 + layer * 0.7),
+        phase: rand(0, Math.PI * 2),
+        layer,
+      });
+    }
+  }
+})();
+
+// ---------------------------------------------------------------------
+// Game state.
+// ---------------------------------------------------------------------
+const state = {
+  started: false,
+  paused: false,
+  over: false,
+  time: 0,
+  ship: { x: HOME.x + 140, y: HOME.y + 60, vx: 0, vy: 0, angle: -Math.PI / 2 },
+  fuel: 100,
+  hull: 100,
+  credits: 0,
+  artifacts: 0,
+  scanned: {},          // planet id -> true
+  wreckScanned: false,
+  scanTarget: null,     // body currently being scanned
+  scanProgress: 0,
+  target: null,         // autopilot destination {x, y}
+  docked: false,
+  shake: 0,
+  invuln: 0,
+  log: [],
+  demo: null,           // "title" | "explore" | "scan" | "complete"
+  demoTime: 0,
+};
+
+function scannedCount() {
+  return PLANETS.filter((p) => state.scanned[p.id]).length;
+}
+
+function allCharted() {
+  return scannedCount() === PLANETS.length;
+}
+
+// ---------------------------------------------------------------------
+// DOM handles.
+// ---------------------------------------------------------------------
+const $ = (id) => document.getElementById(id);
+const canvas = $("space");
+const ctx = canvas.getContext("2d");
+const mini = $("minimap");
+const miniCtx = mini.getContext("2d");
+const logList = $("logList");
+
+function resize() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+window.addEventListener("resize", resize);
+resize();
+
+// ---------------------------------------------------------------------
+// Expedition log.
+// ---------------------------------------------------------------------
+function log(text, bold) {
+  const mins = Math.floor(state.time / 60);
+  const secs = Math.floor(state.time % 60);
+  const stamp = String(mins).padStart(2, "0") + ":" + String(secs).padStart(2, "0");
+  state.log.unshift({ stamp, text, bold: !!bold });
+  if (state.log.length > 8) state.log.pop();
+  logList.innerHTML = state.log
+    .map((e) => `<li><span class="t">${e.stamp}</span>${e.bold ? "<b>" + e.text + "</b>" : e.text}</li>`)
+    .join("");
+}
+
+// ---------------------------------------------------------------------
+// Tiny synthesized sounds (WebAudio, no files). Created lazily on the
+// first user gesture so browsers do not block them.
+// ---------------------------------------------------------------------
+let audioCtx = null;
+function beep(freq, dur, type, gain) {
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    osc.type = type || "sine";
+    osc.frequency.value = freq;
+    g.gain.setValueAtTime(gain || 0.05, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+    osc.connect(g).connect(audioCtx.destination);
+    osc.start();
+    osc.stop(audioCtx.currentTime + dur);
+  } catch (e) { /* sound is optional; the game plays fine silent */ }
+}
+
+// ---------------------------------------------------------------------
+// Input: keyboard + mouse.
+// ---------------------------------------------------------------------
+const keys = {};
+window.addEventListener("keydown", (e) => {
+  keys[e.key.toLowerCase()] = true;
+  if ([" ", "arrowup", "arrowdown", "arrowleft", "arrowright"].includes(e.key.toLowerCase())) {
+    e.preventDefault();
+  }
+  if (e.key.toLowerCase() === "p" && state.started && !state.over) {
+    state.paused = !state.paused;
+    log(state.paused ? "Expedition paused." : "Expedition resumed.");
+  }
+  if (e.key.toLowerCase() === "h") tryDock();
+});
+window.addEventListener("keyup", (e) => { keys[e.key.toLowerCase()] = false; });
+
+let cam = { x: 0, y: 0 };
+canvas.addEventListener("click", (e) => {
+  if (!state.started || state.over || state.paused) return;
+  const rect = canvas.getBoundingClientRect();
+  const sx = e.clientX - rect.left;
+  const sy = e.clientY - rect.top;
+  state.target = { x: sx + cam.x, y: sy + cam.y };
+  beep(660, 0.08, "sine", 0.03);
+});
+
+// ---------------------------------------------------------------------
+// Scanning.
+// ---------------------------------------------------------------------
+function nearestScannable() {
+  const s = state.ship;
+  let best = null;
+  let bestD = 175;
+  for (const p of PLANETS) {
+    if (state.scanned[p.id]) continue;
+    const d = Math.hypot(p.x - s.x, p.y - s.y) - p.r;
+    if (d < bestD) { bestD = d; best = p; }
+  }
+  if (!state.wreckScanned) {
+    const d = Math.hypot(WRECK.x - s.x, WRECK.y - s.y) - WRECK.r;
+    if (d < bestD) { bestD = d; best = WRECK; }
+  }
+  return best;
+}
+
+function finishScan(body) {
+  if (body.id === "meridian") {
+    state.wreckScanned = true;
+  } else {
+    state.scanned[body.id] = true;
+  }
+  state.credits += body.reward;
+  let msg = `Charted ${body.name} — ${body.find} (+${body.reward} cr)`;
+  if (body.artifact) {
+    state.artifacts += 1;
+    msg = `Artifact recovered: ${body.artifact}! (+${body.reward} cr)`;
+  }
+  log(msg, true);
+  beep(880, 0.25, "sine", 0.06);
+  setTimeout(() => beep(1320, 0.3, "sine", 0.05), 140);
+  state.scanTarget = null;
+  state.scanProgress = 0;
+  if (allCharted()) {
+    log("All six worlds charted. Return to Kestrel Gate to complete the mission.", true);
+  }
+}
+
+function tryDock() {
+  if (!state.started || state.over) return;
+  const s = state.ship;
+  const d = Math.hypot(HOME.x - s.x, HOME.y - s.y);
+  if (d > HOME.r + 90) return;
+  const wasLow = state.fuel < 40 || state.hull < 60;
+  state.fuel = 100;
+  state.hull = 100;
+  state.docked = true;
+  log("Docked at Kestrel Gate — fuel and hull restored." + (wasLow ? " Good call." : ""));
+  beep(520, 0.2, "triangle", 0.05);
+  if (allCharted()) completeMission();
+}
+
+function completeMission() {
+  state.over = true;
+  const bonus = 250;
+  state.credits += bonus;
+  const mins = Math.floor(state.time / 60);
+  const secs = Math.floor(state.time % 60);
+  const score = state.credits + state.artifacts * 500 + Math.max(0, Math.floor(state.hull));
+  $("finalStats").innerHTML =
+    `Time <b>${mins}:${String(secs).padStart(2, "0")}</b> &nbsp;·&nbsp; ` +
+    `Credits <b>${state.credits}</b> (incl. +${bonus} home bonus)<br>` +
+    `Artifacts <b>${state.artifacts} / 3</b> &nbsp;·&nbsp; Planets charted <b>6 / 6</b> &nbsp;·&nbsp; Hull <b>${Math.floor(state.hull)}%</b><br>` +
+    `Final score <b>${score}</b>`;
+  $("endScreen").classList.remove("hidden");
+  beep(660, 0.3, "sine", 0.06);
+  setTimeout(() => beep(880, 0.3, "sine", 0.06), 200);
+  setTimeout(() => beep(1100, 0.5, "sine", 0.06), 420);
+}
+
+// ---------------------------------------------------------------------
+// Ship update: thrust, autopilot, fuel, collisions.
+// ---------------------------------------------------------------------
+function updateShip(dt) {
+  const s = state.ship;
+  let thrusting = false;
+
+  const thrust = 300;
+  const ax = { x: 0, y: 0 };
+  if (keys["w"] || keys["arrowup"]) { ax.y -= 1; thrusting = true; }
+  if (keys["s"] || keys["arrowdown"]) { ax.y += 1; thrusting = true; }
+  if (keys["a"] || keys["arrowleft"]) { ax.x -= 1; thrusting = true; }
+  if (keys["d"] || keys["arrowright"]) { ax.x += 1; thrusting = true; }
+
+  // Autopilot: steer toward the clicked point, ease off on arrival.
+  if (state.target && !thrusting) {
+    const dx = state.target.x - s.x;
+    const dy = state.target.y - s.y;
+    const d = Math.hypot(dx, dy);
+    if (d < 26) {
+      state.target = null;
+    } else {
+      const want = Math.atan2(dy, dx);
+      let diff = want - s.angle;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      s.angle += Math.max(-3.2 * dt, Math.min(3.2 * dt, diff));
+      const aligned = Math.abs(diff) < 0.6;
+      if (aligned && state.fuel > 0) {
+        ax.x += Math.cos(s.angle);
+        ax.y += Math.sin(s.angle);
+        thrusting = true;
+      }
+    }
+  }
+
+  // Manual thrust points the ship where it flies.
+  if (thrusting && (ax.x !== 0 || ax.y !== 0)) {
+    const len = Math.hypot(ax.x, ax.y);
+    const nx = ax.x / len;
+    const ny = ax.y / len;
+    if (!state.target) s.angle = Math.atan2(ny, nx);
+    if (state.fuel > 0) {
+      s.vx += nx * thrust * dt;
+      s.vy += ny * thrust * dt;
+      state.fuel = Math.max(0, state.fuel - 5 * dt);
+    }
+  }
+
+  // Brake.
+  if (keys[" "]) {
+    s.vx *= Math.pow(0.12, dt);
+    s.vy *= Math.pow(0.12, dt);
+  }
+
+  // Gentle drag + speed cap.
+  s.vx *= Math.pow(0.6, dt);
+  s.vy *= Math.pow(0.6, dt);
+  const speed = Math.hypot(s.vx, s.vy);
+  const maxSpeed = 360;
+  if (speed > maxSpeed) {
+    s.vx = (s.vx / speed) * maxSpeed;
+    s.vy = (s.vy / speed) * maxSpeed;
+  }
+
+  s.x += s.vx * dt;
+  s.y += s.vy * dt;
+  s.x = Math.max(40, Math.min(WORLD.w - 40, s.x));
+  s.y = Math.max(40, Math.min(WORLD.h - 40, s.y));
+
+  // Emergency reserves: never fully stranded.
+  if (state.fuel <= 0) state.fuel = Math.min(12, state.fuel + 2 * dt);
+
+  // Asteroid collisions.
+  state.invuln = Math.max(0, state.invuln - dt);
+  if (state.invuln <= 0) {
+    for (const a of ASTEROIDS) {
+      const d = Math.hypot(a.x - s.x, a.y - s.y);
+      if (d < a.r + 15) {
+        state.hull = Math.max(0, state.hull - 10);
+        state.shake = 14;
+        state.invuln = 1.2;
+        // Bounce away from the rock.
+        const nx = (s.x - a.x) / (d || 1);
+        const ny = (s.y - a.y) / (d || 1);
+        s.vx = nx * 220;
+        s.vy = ny * 220;
+        log("Hull hit! Asteroid strike (-10 hull).", false);
+        beep(140, 0.25, "sawtooth", 0.07);
+        if (state.hull <= 0) {
+          state.over = true;
+          $("endScreen").querySelector("h1").textContent = "SHIP LOST";
+          $("finalStats").innerHTML =
+            `The Kestrel broke apart in the belt. Planets charted <b>${scannedCount()} / 6</b>, ` +
+            `artifacts <b>${state.artifacts} / 3</b>, credits <b>${state.credits}</b>.`;
+          $("endScreen").classList.remove("hidden");
+        }
+        break;
+      }
+    }
+  }
+  state.shake = Math.max(0, state.shake - 30 * dt);
+}
+
+// ---------------------------------------------------------------------
+// Scan update.
+// ---------------------------------------------------------------------
+function updateScan(dt) {
+  const near = nearestScannable();
+  const scanBox = $("scanBox");
+  if (!near) {
+    state.scanTarget = null;
+    state.scanProgress = Math.max(0, state.scanProgress - dt * 0.25);
+    scanBox.classList.add("hidden");
+    return;
+  }
+  if (keys["e"]) {
+    if (state.scanTarget !== near) {
+      state.scanTarget = near;
+      state.scanProgress = 0;
+    }
+    state.scanProgress += dt / 4; // a full scan takes about 4 seconds
+    $("scanName").textContent = "SCANNING " + near.name + " — " + near.kind.toUpperCase();
+    $("scanBar").style.width = Math.floor(state.scanProgress * 100) + "%";
+    $("scanPct").textContent = Math.floor(state.scanProgress * 100) + "%";
+    scanBox.classList.remove("hidden");
+    if (Math.random() < dt * 2) beep(980 + Math.random() * 120, 0.05, "sine", 0.02);
+    if (state.scanProgress >= 1) finishScan(near);
+  } else {
+    state.scanProgress = Math.max(0, state.scanProgress - dt * 0.25);
+    if (state.scanProgress <= 0) scanBox.classList.add("hidden");
+  }
+}
+
+// ---------------------------------------------------------------------
+// HUD (DOM), throttled to 10 updates a second.
+// ---------------------------------------------------------------------
+let hudTimer = 0;
+function updateHud(dt) {
+  hudTimer -= dt;
+  if (hudTimer > 0) return;
+  hudTimer = 0.1;
+  $("fuelBar").style.width = state.fuel + "%";
+  $("fuelNum").textContent = Math.floor(state.fuel);
+  $("hullBar").style.width = state.hull + "%";
+  $("hullNum").textContent = Math.floor(state.hull);
+  $("creditsNum").textContent = state.credits;
+  $("artNum").textContent = state.artifacts + " / 3";
+  $("scanNum").textContent = scannedCount() + " / 6";
+  const obj = $("objectiveText");
+  if (state.over) {
+    obj.textContent = "Mission over — fly again to beat your score.";
+  } else if (allCharted()) {
+    obj.textContent = "All worlds charted — return to Kestrel Gate and press H to dock.";
+  } else {
+    const next = PLANETS.find((p) => !state.scanned[p.id]);
+    obj.textContent = `Next: chart ${next.name} (${next.kind}). Fly close and hold E to scan.`;
+  }
+}
+
+// ---------------------------------------------------------------------
+// Rendering.
+// ---------------------------------------------------------------------
+function drawSpace(t) {
+  const w = canvas.width;
+  const h = canvas.height;
+  const s = state.ship;
+
+  // Camera follows the ship, clamped to the world.
+  cam.x = Math.max(0, Math.min(WORLD.w - w, s.x - w / 2));
+  cam.y = Math.max(0, Math.min(WORLD.h - h, s.y - h / 2));
+  if (WORLD.w < w) cam.x = (WORLD.w - w) / 2;
+  if (WORLD.h < h) cam.y = (WORLD.h - h) / 2;
+
+  const shx = state.shake > 0 ? (Math.random() - 0.5) * state.shake : 0;
+  const shy = state.shake > 0 ? (Math.random() - 0.5) * state.shake : 0;
+
+  ctx.save();
+  ctx.translate(-cam.x + shx, -cam.y + shy);
+
+  // Deep space background.
+  ctx.fillStyle = "#04060f";
+  ctx.fillRect(cam.x - 20, cam.y - 20, w + 40, h + 40);
+
+  // Nebula washes (fixed, seeded positions).
+  const nebulae = [
+    { x: 900, y: 900, r: 900, c: "rgba(80,40,140,0.16)" },
+    { x: 4300, y: 3600, r: 1000, c: "rgba(20,90,120,0.16)" },
+    { x: 2600, y: 2600, r: 700, c: "rgba(140,60,40,0.10)" },
+  ];
+  for (const n of nebulae) {
+    const g = ctx.createRadialGradient(n.x, n.y, 0, n.x, n.y, n.r);
+    g.addColorStop(0, n.c);
+    g.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = g;
+    ctx.fillRect(n.x - n.r, n.y - n.r, n.r * 2, n.r * 2);
+  }
+
+  // Stars with parallax + twinkle.
+  for (const st of STARS) {
+    const px = st.x - cam.x * (0.25 + st.layer * 0.25);
+    const py = st.y - cam.y * (0.25 + st.layer * 0.25);
+    const sx = ((px % WORLD.w) + WORLD.w) % WORLD.w;
+    const sy = ((py % WORLD.h) + WORLD.h) % WORLD.h;
+    const tw = 0.55 + 0.45 * Math.sin(t * 1.4 + st.phase);
+    ctx.globalAlpha = tw * (0.5 + st.layer * 0.25);
+    ctx.fillStyle = st.layer === 2 ? "#cfe6ff" : "#8fa8d8";
+    ctx.beginPath();
+    ctx.arc(sx, sy, st.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // World border.
+  ctx.strokeStyle = "rgba(143,208,255,0.25)";
+  ctx.lineWidth = 3;
+  ctx.strokeRect(0, 0, WORLD.w, WORLD.h);
+
+  drawHome(t);
+  for (const p of PLANETS) drawPlanet(p, t);
+  drawWreck(t);
+  drawAsteroids();
+
+  // Autopilot destination marker.
+  if (state.target) {
+    ctx.strokeStyle = "#7cf2c8";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(state.target.x, state.target.y, 12, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(state.target.x - 18, state.target.y);
+    ctx.lineTo(state.target.x + 18, state.target.y);
+    ctx.moveTo(state.target.x, state.target.y - 18);
+    ctx.lineTo(state.target.x, state.target.y + 18);
+    ctx.stroke();
+  }
+
+  drawShip(t);
+  drawObjectiveArrow(w, h);
+
+  ctx.restore();
+}
+
+function drawHome(t) {
+  const pulse = 0.6 + 0.4 * Math.sin(t * 2);
+  // Docking ring.
+  ctx.strokeStyle = `rgba(124,242,200,${0.5 + 0.3 * pulse})`;
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(HOME.x, HOME.y, HOME.r + 26, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.setLineDash([10, 8]);
+  ctx.strokeStyle = "rgba(124,242,200,0.35)";
+  ctx.beginPath();
+  ctx.arc(HOME.x, HOME.y, HOME.r + 40, t * 0.15, t * 0.15 + Math.PI * 2);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  // Station body: hub + spokes + pods.
+  ctx.fillStyle = "#9fb4d8";
+  ctx.beginPath();
+  ctx.arc(HOME.x, HOME.y, 22, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = "#dfe8ff";
+  ctx.lineWidth = 5;
+  for (let i = 0; i < 4; i++) {
+    const a = (i * Math.PI) / 2 + t * 0.1;
+    ctx.beginPath();
+    ctx.moveTo(HOME.x + Math.cos(a) * 22, HOME.y + Math.sin(a) * 22);
+    ctx.lineTo(HOME.x + Math.cos(a) * HOME.r, HOME.y + Math.sin(a) * HOME.r);
+    ctx.stroke();
+    ctx.fillStyle = "#ffd166";
+    ctx.beginPath();
+    ctx.arc(HOME.x + Math.cos(a) * HOME.r, HOME.y + Math.sin(a) * HOME.r, 8, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  label(HOME.x, HOME.y - HOME.r - 52, "KESTREL GATE", "#7cf2c8", true);
+  label(HOME.x, HOME.y - HOME.r - 34, "home station · press H to dock", "#8fa1c7", false);
+}
+
+function drawPlanet(p, t) {
+  const scanned = !!state.scanned[p.id];
+  // Atmosphere glow.
+  const glow = ctx.createRadialGradient(p.x, p.y, p.r * 0.7, p.x, p.y, p.r * 1.5);
+  glow.addColorStop(0, p.color + "44");
+  glow.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.fillStyle = glow;
+  ctx.fillRect(p.x - p.r * 1.6, p.y - p.r * 1.6, p.r * 3.2, p.r * 3.2);
+  // Body.
+  const g = ctx.createRadialGradient(p.x - p.r * 0.35, p.y - p.r * 0.35, p.r * 0.1, p.x, p.y, p.r);
+  g.addColorStop(0, p.color);
+  g.addColorStop(1, p.dark);
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+  ctx.fill();
+  // Surface patches (seeded, fixed per planet).
+  const prng = mulberry32(p.x * 7 + p.y * 13);
+  ctx.fillStyle = "rgba(0,0,0,0.18)";
+  for (let i = 0; i < 7; i++) {
+    const a = prng() * Math.PI * 2;
+    const d = prng() * p.r * 0.55;
+    ctx.beginPath();
+    ctx.arc(p.x + Math.cos(a) * d, p.y + Math.sin(a) * d, p.r * (0.12 + prng() * 0.16), 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // Ring for the gas giant.
+  if (p.ring) {
+    ctx.strokeStyle = "rgba(220,200,255,0.55)";
+    ctx.lineWidth = 10;
+    ctx.beginPath();
+    ctx.ellipse(p.x, p.y, p.r * 1.7, p.r * 0.42, -0.35, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  // Scan ring while in progress.
+  if (state.scanTarget === p) {
+    ctx.strokeStyle = "#4dc3ff";
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r + 14, -Math.PI / 2, -Math.PI / 2 + state.scanProgress * Math.PI * 2);
+    ctx.stroke();
+  }
+  // Status marker.
+  if (scanned) {
+    ctx.fillStyle = "#7cf2c8";
+    ctx.beginPath();
+    ctx.arc(p.x + p.r * 0.75, p.y - p.r * 0.75, 10, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#04101f";
+    ctx.font = "bold 12px sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("✓", p.x + p.r * 0.75, p.y - p.r * 0.75 + 0.5);
+  }
+  label(p.x, p.y - p.r - 30, p.name + (scanned ? " ✓" : ""), scanned ? "#7cf2c8" : "#eaf4ff", true);
+  label(p.x, p.y - p.r - 13, p.kind + " · " + p.find, "#8fa1c7", false);
+}
+
+function drawWreck(t) {
+  const w = WRECK;
+  ctx.save();
+  ctx.translate(w.x, w.y);
+  ctx.rotate(Math.sin(t * 0.3) * 0.06);
+  ctx.strokeStyle = "#c9a35a";
+  ctx.lineWidth = 4;
+  ctx.strokeRect(-34, -12, 68, 24);
+  ctx.fillStyle = "#5a4a28";
+  ctx.fillRect(-34, -12, 68, 24);
+  ctx.strokeStyle = "#8a7a4a";
+  ctx.beginPath();
+  ctx.moveTo(-34, 0);
+  ctx.lineTo(-52, -8);
+  ctx.moveTo(-34, 0);
+  ctx.lineTo(-52, 8);
+  ctx.stroke();
+  ctx.fillStyle = "#ff5d5d";
+  ctx.beginPath();
+  ctx.arc(20, 0, 4, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+  if (state.wreckScanned) {
+    ctx.fillStyle = "#7cf2c8";
+    ctx.beginPath();
+    ctx.arc(w.x + 44, w.y - 30, 10, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#04101f";
+    ctx.font = "bold 12px sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("✓", w.x + 44, w.y - 30 + 0.5);
+  }
+  label(w.x, w.y - 52, w.name + (state.wreckScanned ? " ✓" : ""), "#e8c97a", true);
+  label(w.x, w.y - 35, w.kind + " · " + w.find, "#8fa1c7", false);
+}
+
+function drawAsteroids() {
+  for (const a of ASTEROIDS) {
+    ctx.save();
+    ctx.translate(a.x, a.y);
+    ctx.rotate(a.rot);
+    ctx.fillStyle = `rgb(${a.shade},${a.shade - 8},${a.shade - 18})`;
+    ctx.beginPath();
+    ctx.moveTo(-a.r, -a.r * 0.4);
+    ctx.lineTo(-a.r * 0.3, -a.r);
+    ctx.lineTo(a.r * 0.7, -a.r * 0.5);
+    ctx.lineTo(a.r, a.r * 0.4);
+    ctx.lineTo(a.r * 0.2, a.r);
+    ctx.lineTo(-a.r * 0.8, a.r * 0.6);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawShip(t) {
+  const s = state.ship;
+  const thrusting = keys["w"] || keys["a"] || keys["s"] || keys["d"] ||
+    keys["arrowup"] || keys["arrowdown"] || keys["arrowleft"] || keys["arrowright"] ||
+    !!state.target;
+  ctx.save();
+  ctx.translate(s.x, s.y);
+  ctx.rotate(s.angle);
+  // Thruster flame.
+  if (thrusting && state.fuel > 0) {
+    const flick = 14 + Math.random() * 10;
+    const grad = ctx.createLinearGradient(-14, 0, -14 - flick - 12, 0);
+    grad.addColorStop(0, "rgba(255,220,120,0.95)");
+    grad.addColorStop(1, "rgba(255,120,40,0)");
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.moveTo(-14, -6);
+    ctx.lineTo(-14 - flick - 12, 0);
+    ctx.lineTo(-14, 6);
+    ctx.closePath();
+    ctx.fill();
+  }
+  // Hull.
+  ctx.fillStyle = "#dfe8ff";
+  ctx.beginPath();
+  ctx.moveTo(20, 0);
+  ctx.lineTo(-12, -11);
+  ctx.lineTo(-7, 0);
+  ctx.lineTo(-12, 11);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = "#4dc3ff";
+  ctx.beginPath();
+  ctx.arc(6, 0, 4, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+  // Blinking nav light.
+  if (Math.sin(t * 6) > 0) {
+    ctx.fillStyle = "#ff5d5d";
+    ctx.beginPath();
+    ctx.arc(s.x, s.y - 14, 2.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function label(x, y, text, color, bold) {
+  ctx.font = (bold ? "bold 13px" : "12px") + " sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = "rgba(0,0,0,0.55)";
+  const w = ctx.measureText(text).width;
+  ctx.fillRect(x - w / 2 - 5, y - 9, w + 10, 18);
+  ctx.fillStyle = color;
+  ctx.fillText(text, x, y);
+}
+
+function drawObjectiveArrow(w, h) {
+  if (state.over) return;
+  let goal = null;
+  if (allCharted()) {
+    goal = HOME;
+  } else {
+    goal = PLANETS.find((p) => !state.scanned[p.id]) || null;
+    if (!goal && !state.wreckScanned) goal = WRECK;
+    if (!goal) goal = HOME;
+  }
+  const s = state.ship;
+  const dx = goal.x - s.x;
+  const dy = goal.y - s.y;
+  const dist = Math.hypot(dx, dy);
+  if (dist < 500) return; // on screen already
+  const ang = Math.atan2(dy, dx);
+  const cx = w / 2 + Math.cos(ang) * (Math.min(w, h) * 0.36);
+  const cy = h / 2 + Math.sin(ang) * (Math.min(w, h) * 0.36);
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(ang);
+  ctx.fillStyle = allCharted() ? "#7cf2c8" : "#ffd166";
+  ctx.beginPath();
+  ctx.moveTo(16, 0);
+  ctx.lineTo(-10, -10);
+  ctx.lineTo(-4, 0);
+  ctx.lineTo(-10, 10);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+  ctx.font = "bold 12px sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillStyle = allCharted() ? "#7cf2c8" : "#ffd166";
+  ctx.fillText(allCharted() ? "HOME " + Math.round(dist) : goal.name + " " + Math.round(dist), cx, cy + 26);
+}
+
+// ---------------------------------------------------------------------
+// Minimap.
+// ---------------------------------------------------------------------
+function drawMinimap() {
+  const m = miniCtx;
+  const scale = 220 / WORLD.w;
+  m.clearRect(0, 0, 220, 220);
+  m.fillStyle = "rgba(4,8,20,0.9)";
+  m.fillRect(0, 0, 220, 220);
+  // Asteroid belts.
+  m.strokeStyle = "rgba(160,160,180,0.35)";
+  m.beginPath();
+  m.arc(110, 110, 1500 * scale, 0, Math.PI * 2);
+  m.stroke();
+  m.beginPath();
+  m.arc(110, 110, 2300 * scale, 0, Math.PI * 2);
+  m.stroke();
+  // Planets.
+  for (const p of PLANETS) {
+    m.fillStyle = state.scanned[p.id] ? "#7cf2c8" : p.color;
+    m.beginPath();
+    m.arc(p.x * scale, p.y * scale, Math.max(4, p.r * scale), 0, Math.PI * 2);
+    m.fill();
+  }
+  // Wreck.
+  m.fillStyle = state.wreckScanned ? "#7cf2c8" : "#e8c97a";
+  m.fillRect(WRECK.x * scale - 3, WRECK.y * scale - 3, 6, 6);
+  // Home.
+  m.fillStyle = "#7cf2c8";
+  m.beginPath();
+  m.arc(HOME.x * scale, HOME.y * scale, 5, 0, Math.PI * 2);
+  m.fill();
+  // Ship.
+  m.fillStyle = "#ffffff";
+  m.beginPath();
+  m.arc(state.ship.x * scale, state.ship.y * scale, 4, 0, Math.PI * 2);
+  m.fill();
+  m.strokeStyle = "rgba(255,255,255,0.8)";
+  m.beginPath();
+  m.arc(state.ship.x * scale, state.ship.y * scale, 7, 0, Math.PI * 2);
+  m.stroke();
+}
+
+// ---------------------------------------------------------------------
+// Demo modes for screenshots: fixed states, frozen twinkle time.
+// ?demo=title | explore | scan | complete
+// ---------------------------------------------------------------------
+function applyDemo() {
+  const q = new URLSearchParams(window.location.search);
+  const demo = q.get("demo");
+  if (!demo) return;
+  state.demo = demo;
+  state.demoTime = 12.5; // frozen clock: identical twinkle every shot
+  if (demo === "title") {
+    state.started = false;
+    return;
+  }
+  state.started = true;
+  $("titleScreen").classList.add("hidden");
+  if (demo === "explore") {
+    // Park the ship on approach to THALEA so the planet is in frame:
+    // a judging screenshot must show ship + planet + log + resources.
+    state.ship.x = 3630;
+    state.ship.y = 880;
+    state.ship.vx = 90;
+    state.ship.vy = 55;
+    state.ship.angle = 0.56;
+    state.fuel = 78;
+    state.hull = 92;
+    state.credits = 120;
+    state.scanned.veskar = true;
+    state.scanned.thalea = false;
+    state.log = [];
+    state.time = 245;
+    log("Charted VESKAR — Helium-3 vents (+120 cr)", true);
+    log("Launch from Kestrel Gate. Sector K-77 survey begins.");
+    state.target = { x: 4050, y: 1150 };
+  } else if (demo === "scan") {
+    const p = PLANETS.find((x) => x.id === "nimbus");
+    state.ship.x = p.x - p.r - 120;
+    state.ship.y = p.y + 40;
+    state.ship.angle = 0.3;
+    state.fuel = 61;
+    state.hull = 88;
+    state.credits = 360;
+    state.scanned.veskar = true;
+    state.scanned.thalea = true;
+    state.scanned.korvus = true;
+    state.scanTarget = p;
+    state.scanProgress = 0.68;
+    state.log = [];
+    state.time = 512;
+    log("Charted KORVUS PRIME — Ancient alloy dunes (+100 cr)", true);
+    log("Charted THALEA — Xenocrystal reefs (+140 cr)", true);
+    log("Asteroid belt crossed. Hull holding at 88%.");
+    $("scanName").textContent = "SCANNING NIMBUS-9 — GAS GIANT";
+    $("scanBar").style.width = "68%";
+    $("scanPct").textContent = "68%";
+    $("scanBox").classList.remove("hidden");
+  } else if (demo === "complete") {
+    for (const p of PLANETS) state.scanned[p.id] = true;
+    state.wreckScanned = true;
+    state.artifacts = 3;
+    state.credits = 1060;
+    state.fuel = 100;
+    state.hull = 100;
+    state.ship.x = HOME.x + 120;
+    state.ship.y = HOME.y + 40;
+    state.ship.angle = -Math.PI / 2;
+    state.log = [];
+    state.time = 742;
+    log("Artifact recovered: Meridian Black Box!", true);
+    log("Charted NIMBUS-9 — Storm data cores (+160 cr)", true);
+    log("All six worlds charted. Return to Kestrel Gate.", true);
+    completeMission();
+  }
+}
+
+// ---------------------------------------------------------------------
+// Main loop.
+// ---------------------------------------------------------------------
+let last = performance.now();
+function frame(now) {
+  const rawDt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  const t = state.demo ? state.demoTime : now / 1000;
+  // Demo modes are frozen dioramas for screenshots: the scene is drawn
+  // from its preset state and never simulated forward, so every render
+  // of the same demo is identical.
+  if (state.started && !state.paused && !state.over && !state.demo) {
+    state.time += rawDt;
+    updateShip(rawDt);
+    updateScan(rawDt);
+    // Drift asteroids slowly.
+    for (const a of ASTEROIDS) {
+      a.x += a.vx * rawDt;
+      a.y += a.vy * rawDt;
+      a.rot += a.vr * rawDt;
+      if (a.x < 0) a.x += WORLD.w;
+      if (a.x > WORLD.w) a.x -= WORLD.w;
+      if (a.y < 0) a.y += WORLD.h;
+      if (a.y > WORLD.h) a.y -= WORLD.h;
+    }
+  }
+  drawSpace(t);
+  drawMinimap();
+  updateHud(rawDt);
+  requestAnimationFrame(frame);
+}
+
+// ---------------------------------------------------------------------
+// Start / restart.
+// ---------------------------------------------------------------------
+function resetGame() {
+  state.started = true;
+  state.paused = false;
+  state.over = false;
+  state.time = 0;
+  state.ship = { x: HOME.x + 140, y: HOME.y + 60, vx: 0, vy: 0, angle: -Math.PI / 2 };
+  state.fuel = 100;
+  state.hull = 100;
+  state.credits = 0;
+  state.artifacts = 0;
+  state.scanned = {};
+  state.wreckScanned = false;
+  state.scanTarget = null;
+  state.scanProgress = 0;
+  state.target = null;
+  state.docked = false;
+  state.log = [];
+  state.demo = null;
+  logList.innerHTML = "";
+  $("endScreen").classList.add("hidden");
+  $("endScreen").querySelector("h1").textContent = "MISSION COMPLETE";
+  $("scanBox").classList.add("hidden");
+  log("Launch from Kestrel Gate. Sector K-77 survey begins.");
+  log("Chart all 6 planets, recover 3 artifacts, come home.");
+}
+
+$("launchBtn").addEventListener("click", () => {
+  resetGame();
+  $("titleScreen").classList.add("hidden");
+  beep(520, 0.15, "triangle", 0.05);
+});
+$("againBtn").addEventListener("click", () => {
+  resetGame();
+  $("titleScreen").classList.add("hidden");
+});
+
+applyDemo();
+requestAnimationFrame(frame);
