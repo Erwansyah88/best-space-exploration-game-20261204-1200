@@ -355,7 +355,7 @@ function updateShip(dt) {
   if (state.invuln <= 0) {
     for (const a of ASTEROIDS) {
       const d = Math.hypot(a.x - s.x, a.y - s.y);
-      if (d < a.r + 15) {
+      if (d < a.r + 20) { // nose reaches 28px out, so the hitbox must match the new hull
         state.hull = Math.max(0, state.hull - 10);
         state.shake = 14;
         state.invuln = 1.2;
@@ -671,49 +671,222 @@ function drawAsteroids() {
   }
 }
 
+// Ship banking: the Kestrel leans into its turns. The turn rate is tracked
+// across frames and smoothed, so the wings foreshorten when the ship banks
+// instead of spinning flat like a paper cutout.
+let prevShipAngle = null;
+let prevShipT = 0;
+let shipBank = 0;
+
 function drawShip(t) {
   const s = state.ship;
   const thrusting = keys["w"] || keys["a"] || keys["s"] || keys["d"] ||
     keys["arrowup"] || keys["arrowdown"] || keys["arrowleft"] || keys["arrowright"] ||
     !!state.target;
+
+  // Update the banking angle from the turn rate.
+  if (prevShipAngle === null) {
+    prevShipAngle = s.angle;
+    prevShipT = t;
+  }
+  const dtShip = Math.max(0.001, Math.min(0.1, (t - prevShipT) / 1000));
+  let turnDiff = s.angle - prevShipAngle;
+  while (turnDiff > Math.PI) turnDiff -= Math.PI * 2;
+  while (turnDiff < -Math.PI) turnDiff += Math.PI * 2;
+  const targetBank = Math.max(-1, Math.min(1, (turnDiff / dtShip) * 0.12));
+  shipBank += (targetBank - shipBank) * 0.18;
+  prevShipAngle = s.angle;
+  prevShipT = t;
+
   ctx.save();
   ctx.translate(s.x, s.y);
   ctx.rotate(s.angle);
-  // Thruster flame.
+  // Bank foreshortening: squash across the heading while turning.
+  ctx.transform(1, 0, 0, 1 - Math.abs(shipBank) * 0.28, 0, 0);
+
+  // Engine glow + thruster flame (behind the hull, reacts to thrust).
   if (thrusting && state.fuel > 0) {
-    const flick = 14 + Math.random() * 10;
-    const grad = ctx.createLinearGradient(-14, 0, -14 - flick - 12, 0);
+    const flick = 16 + Math.random() * 12;
+    const glow = ctx.createRadialGradient(-26, 0, 2, -26, 0, 28);
+    glow.addColorStop(0, "rgba(255,180,80,0.55)");
+    glow.addColorStop(1, "rgba(255,120,40,0)");
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(-26, 0, 28, 0, Math.PI * 2);
+    ctx.fill();
+    // Outer flame.
+    const grad = ctx.createLinearGradient(-20, 0, -20 - flick - 16, 0);
     grad.addColorStop(0, "rgba(255,220,120,0.95)");
+    grad.addColorStop(0.5, "rgba(255,150,60,0.85)");
     grad.addColorStop(1, "rgba(255,120,40,0)");
     ctx.fillStyle = grad;
     ctx.beginPath();
-    ctx.moveTo(-14, -6);
-    ctx.lineTo(-14 - flick - 12, 0);
-    ctx.lineTo(-14, 6);
+    ctx.moveTo(-20, -7);
+    ctx.lineTo(-20 - flick - 16, 0);
+    ctx.lineTo(-20, 7);
+    ctx.closePath();
+    ctx.fill();
+    // Hot inner core.
+    const core = ctx.createLinearGradient(-20, 0, -20 - flick * 0.6, 0);
+    core.addColorStop(0, "rgba(255,255,230,0.95)");
+    core.addColorStop(1, "rgba(255,200,90,0)");
+    ctx.fillStyle = core;
+    ctx.beginPath();
+    ctx.moveTo(-20, -3.5);
+    ctx.lineTo(-20 - flick * 0.6, 0);
+    ctx.lineTo(-20, 3.5);
     ctx.closePath();
     ctx.fill();
   }
-  // Hull.
-  ctx.fillStyle = "#dfe8ff";
+
+  // Swept delta wings (darker steel, light leading edge).
+  for (const side of [-1, 1]) {
+    ctx.fillStyle = "#8fa5cf";
+    ctx.beginPath();
+    ctx.moveTo(8, side * 4);
+    ctx.lineTo(-22, side * 17);
+    ctx.lineTo(-25, side * 14);
+    ctx.lineTo(-8, side * 5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = "rgba(220,235,255,0.7)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(8, side * 4);
+    ctx.lineTo(-22, side * 17);
+    ctx.stroke();
+  }
+
+  // Twin engine pods with glowing nozzles.
+  for (const side of [-1, 1]) {
+    ctx.fillStyle = "#4a5a82";
+    ctx.beginPath();
+    ctx.moveTo(-13, side * 7);
+    ctx.lineTo(-23, side * 9);
+    ctx.lineTo(-23, side * 13);
+    ctx.lineTo(-13, side * 11);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = thrusting && state.fuel > 0 ? "#ffb347" : "#2c3a5e";
+    ctx.beginPath();
+    ctx.arc(-23, side * 11, 2.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Fuselage: elongated survey hull with a metallic gradient.
+  const hullGrad = ctx.createLinearGradient(0, -8, 0, 8);
+  hullGrad.addColorStop(0, "#f4f8ff");
+  hullGrad.addColorStop(0.55, "#c3d2f0");
+  hullGrad.addColorStop(1, "#7d8fb8");
+  ctx.fillStyle = hullGrad;
   ctx.beginPath();
-  ctx.moveTo(20, 0);
-  ctx.lineTo(-12, -11);
-  ctx.lineTo(-7, 0);
-  ctx.lineTo(-12, 11);
+  ctx.moveTo(28, 0);
+  ctx.lineTo(10, -6);
+  ctx.lineTo(-14, -7);
+  ctx.lineTo(-22, -4);
+  ctx.lineTo(-22, 4);
+  ctx.lineTo(-14, 7);
+  ctx.lineTo(10, 6);
   ctx.closePath();
   ctx.fill();
-  ctx.fillStyle = "#4dc3ff";
+  ctx.strokeStyle = "rgba(20,30,60,0.65)";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  // Belly shade.
+  ctx.fillStyle = "rgba(40,55,95,0.28)";
   ctx.beginPath();
-  ctx.arc(6, 0, 4, 0, Math.PI * 2);
+  ctx.moveTo(28, 0);
+  ctx.lineTo(10, 6);
+  ctx.lineTo(-14, 7);
+  ctx.lineTo(-22, 4);
+  ctx.lineTo(-22, 0);
+  ctx.lineTo(28, 0);
+  ctx.closePath();
   ctx.fill();
-  ctx.restore();
-  // Blinking nav light.
+  // Gold nose tip.
+  ctx.fillStyle = "#ffd166";
+  ctx.beginPath();
+  ctx.moveTo(28, 0);
+  ctx.lineTo(20, -3);
+  ctx.lineTo(20, 3);
+  ctx.closePath();
+  ctx.fill();
+  // Panel lines.
+  ctx.strokeStyle = "rgba(30,45,85,0.35)";
+  ctx.lineWidth = 1;
+  for (const px of [8, -8]) {
+    ctx.beginPath();
+    ctx.moveTo(px, -6);
+    ctx.lineTo(px, 6);
+    ctx.stroke();
+  }
+
+  // Cockpit canopy: bright survey glass with a specular highlight.
+  const canopy = ctx.createRadialGradient(12, -2, 1, 9, 0, 9);
+  canopy.addColorStop(0, "#e6f9ff");
+  canopy.addColorStop(0.45, "#57c8ff");
+  canopy.addColorStop(1, "#1a5fb0");
+  ctx.fillStyle = canopy;
+  ctx.beginPath();
+  ctx.ellipse(9, 0, 8, 4.5, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = "rgba(10,30,70,0.5)";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.fillStyle = "rgba(255,255,255,0.85)";
+  ctx.beginPath();
+  ctx.ellipse(12, -1.8, 3.5, 1.5, -0.2, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Sensor antenna with a blinking tip.
+  ctx.strokeStyle = "#9fb2d8";
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(-4, -6);
+  ctx.lineTo(-9, -13);
+  ctx.stroke();
   if (Math.sin(t * 6) > 0) {
     ctx.fillStyle = "#ff5d5d";
     ctx.beginPath();
-    ctx.arc(s.x, s.y - 14, 2.5, 0, Math.PI * 2);
+    ctx.arc(-9, -13, 2, 0, Math.PI * 2);
     ctx.fill();
   }
+
+  // Running lights: red port, green starboard, white tail strobe.
+  const lights = [
+    { x: -23, y: -16, color: "#ff5d5d" },
+    { x: -23, y: 16, color: "#5dff8a" },
+  ];
+  for (const L of lights) {
+    ctx.fillStyle = L.color;
+    ctx.globalAlpha = 0.3;
+    ctx.beginPath();
+    ctx.arc(L.x, L.y, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+    ctx.beginPath();
+    ctx.arc(L.x, L.y, 2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  if (Math.sin(t * 6) > 0) {
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath();
+    ctx.arc(-23, 0, 2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Shield shimmer while invulnerable after an asteroid hit.
+  if (state.invuln > 0) {
+    const pulse = 0.22 + 0.18 * Math.sin(t * 10);
+    ctx.strokeStyle = "rgba(120,220,255," + pulse + ")";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 36, 23, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.fillStyle = "rgba(120,220,255," + (pulse * 0.25) + ")";
+    ctx.fill();
+  }
+  ctx.restore();
 }
 
 function label(x, y, text, color, bold) {
@@ -795,15 +968,18 @@ function drawMinimap() {
   m.beginPath();
   m.arc(HOME.x * scale, HOME.y * scale, 5, 0, Math.PI * 2);
   m.fill();
-  // Ship.
+  // Ship: a small dart pointing along its heading, like the real one.
+  m.save();
+  m.translate(state.ship.x * scale, state.ship.y * scale);
+  m.rotate(state.ship.angle);
   m.fillStyle = "#ffffff";
   m.beginPath();
-  m.arc(state.ship.x * scale, state.ship.y * scale, 4, 0, Math.PI * 2);
+  m.moveTo(6, 0);
+  m.lineTo(-4, -4);
+  m.lineTo(-4, 4);
+  m.closePath();
   m.fill();
-  m.strokeStyle = "rgba(255,255,255,0.8)";
-  m.beginPath();
-  m.arc(state.ship.x * scale, state.ship.y * scale, 7, 0, Math.PI * 2);
-  m.stroke();
+  m.restore();
 }
 
 // ---------------------------------------------------------------------
