@@ -463,9 +463,11 @@ function drawSpace(t) {
 
   // Nebula washes (fixed, seeded positions).
   const nebulae = [
-    { x: 900, y: 900, r: 900, c: "rgba(80,40,140,0.16)" },
-    { x: 4300, y: 3600, r: 1000, c: "rgba(20,90,120,0.16)" },
-    { x: 2600, y: 2600, r: 700, c: "rgba(140,60,40,0.10)" },
+    { x: 900, y: 900, r: 900, c: "rgba(80,40,140,0.20)" },
+    { x: 4300, y: 3600, r: 1000, c: "rgba(20,90,120,0.20)" },
+    { x: 2600, y: 2600, r: 700, c: "rgba(140,60,40,0.13)" },
+    { x: 2400, y: 4400, r: 800, c: "rgba(20,110,80,0.12)" },
+    { x: 2600, y: 700, r: 700, c: "rgba(60,120,180,0.10)" },
   ];
   for (const n of nebulae) {
     const g = ctx.createRadialGradient(n.x, n.y, 0, n.x, n.y, n.r);
@@ -557,40 +559,407 @@ function drawHome(t) {
   label(HOME.x, HOME.y - HOME.r - 34, "home station · press H to dock", "#8fa1c7", false);
 }
 
+// ---------------------------------------------------------------------
+// Planet surfaces. Every world is painted with its own seeded detail so
+// the six planets are recognizable at a glance; only glows and twinkles
+// animate with time t, so screenshots stay reproducible.
+// ---------------------------------------------------------------------
+
+// Mix a #rrggbb color toward white (f > 0) or black (f < 0) by |f|.
+function shade(hex, f) {
+  const n = parseInt(hex.slice(1), 16);
+  const r = (n >> 16) & 255;
+  const g = (n >> 8) & 255;
+  const b = n & 255;
+  const t = f > 0 ? 255 : 0;
+  const a = Math.abs(f);
+  const m = (v) => Math.round(v + (t - v) * a);
+  return `rgb(${m(r)},${m(g)},${m(b)})`;
+}
+
+// Jagged polyline points from (x0, y0): n segments stepping roughly
+// (dx, dy) with random jitter. Used for lava cracks and ice fractures.
+function jaggedPoints(prng, x0, y0, dx, dy, n, jit) {
+  const pts = [[x0, y0]];
+  let x = x0;
+  let y = y0;
+  for (let i = 0; i < n; i++) {
+    x += dx + (prng() - 0.5) * jit;
+    y += dy + (prng() - 0.5) * jit;
+    pts.push([x, y]);
+  }
+  return pts;
+}
+
+function strokePoints(pts) {
+  ctx.beginPath();
+  ctx.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+  ctx.stroke();
+}
+
+// A soft crater: dark bowl plus a lit rim on the upper-left edge.
+function crater(x, y, r, darkAlpha) {
+  ctx.fillStyle = `rgba(0,0,0,${darkAlpha})`;
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = "rgba(255,255,255,0.22)";
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.arc(x, y, r, Math.PI * 0.9, Math.PI * 1.7);
+  ctx.stroke();
+}
+
+// A soft white cloud wisp: a flattened radial gradient ellipse.
+function wisp(x, y, rx, ry, alpha) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(1, ry / rx);
+  const g = ctx.createRadialGradient(0, 0, 0, 0, 0, rx);
+  g.addColorStop(0, `rgba(255,255,255,${alpha})`);
+  g.addColorStop(1, "rgba(255,255,255,0)");
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.arc(0, 0, rx, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+// VESKAR, ember world: glowing lava cracks, craters, helium-3 vents.
+function paintEmber(p, prng, t) {
+  const R = p.r;
+  for (let i = 0; i < 5; i++) {
+    const a = prng() * Math.PI * 2;
+    const d = prng() * R * 0.4;
+    const x0 = p.x + Math.cos(a) * d;
+    const y0 = p.y + Math.sin(a) * d;
+    const ang = prng() * Math.PI * 2;
+    const len = R * (0.4 + prng() * 0.5);
+    const seg = 5 + Math.floor(prng() * 4);
+    const pts = jaggedPoints(prng, x0, y0, (Math.cos(ang) * len) / seg, (Math.sin(ang) * len) / seg, seg, R * 0.2);
+    const pulse = 0.7 + 0.3 * Math.sin(t * 2 + i * 1.7);
+    ctx.save();
+    ctx.shadowColor = "#ff8c2e";
+    ctx.shadowBlur = 12;
+    ctx.strokeStyle = `rgba(255,140,46,${0.8 * pulse})`;
+    ctx.lineWidth = 3;
+    strokePoints(pts);
+    ctx.shadowBlur = 5;
+    ctx.strokeStyle = `rgba(255,240,170,${0.9 * pulse})`;
+    ctx.lineWidth = 1.2;
+    strokePoints(pts);
+    ctx.restore();
+  }
+  for (let i = 0; i < 3; i++) {
+    const a = prng() * Math.PI * 2;
+    const d = prng() * R * 0.55;
+    crater(p.x + Math.cos(a) * d, p.y + Math.sin(a) * d, R * (0.08 + prng() * 0.08), 0.35);
+  }
+  for (let i = 0; i < 3; i++) {
+    const a = prng() * Math.PI * 2;
+    const d = prng() * R * 0.5;
+    const vx = p.x + Math.cos(a) * d;
+    const vy = p.y + Math.sin(a) * d;
+    const pulse = 0.6 + 0.4 * Math.sin(t * 2.4 + i * 2.1);
+    const g = ctx.createRadialGradient(vx, vy, 0, vx, vy, R * 0.1);
+    g.addColorStop(0, `rgba(255,220,120,${0.95 * pulse})`);
+    g.addColorStop(0.4, `rgba(255,140,40,${0.6 * pulse})`);
+    g.addColorStop(1, "rgba(255,120,30,0)");
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(vx, vy, R * 0.1, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+// THALEA, ocean world: swirl currents, polar ice cap, xenocrystal reefs.
+function paintOcean(p, prng, t) {
+  const R = p.r;
+  for (let i = 0; i < 5; i++) {
+    const y0 = p.y - R * 0.7 + i * R * 0.32;
+    const bend = (prng() - 0.5) * R * 1.1;
+    const drop = (prng() - 0.5) * R * 0.3;
+    ctx.strokeStyle = i % 2 === 0 ? "rgba(150,215,255,0.30)" : "rgba(0,45,95,0.30)";
+    ctx.lineWidth = R * (0.08 + prng() * 0.06);
+    ctx.beginPath();
+    ctx.moveTo(p.x - R, y0);
+    ctx.quadraticCurveTo(p.x + bend, y0 + R * 0.22, p.x + R, y0 + drop);
+    ctx.stroke();
+  }
+  const cap = ctx.createRadialGradient(p.x, p.y - R * 0.95, 0, p.x, p.y - R * 0.95, R * 0.55);
+  cap.addColorStop(0, "rgba(235,248,255,0.95)");
+  cap.addColorStop(0.7, "rgba(200,230,255,0.55)");
+  cap.addColorStop(1, "rgba(200,230,255,0)");
+  ctx.fillStyle = cap;
+  ctx.beginPath();
+  ctx.ellipse(p.x, p.y - R * 0.9, R * 0.8, R * 0.4, 0, 0, Math.PI * 2);
+  ctx.fill();
+  for (let i = 0; i < 9; i++) {
+    const a = prng() * Math.PI * 2;
+    const d = prng() * R * 0.62;
+    const x = p.x + Math.cos(a) * d;
+    const y = p.y + Math.sin(a) * d;
+    const s = R * (0.03 + prng() * 0.03);
+    const tw = 0.45 + 0.55 * Math.sin(t * 3 + i * 1.3);
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(Math.PI / 4);
+    ctx.shadowColor = "#6ff2ff";
+    ctx.shadowBlur = 8;
+    ctx.fillStyle = `rgba(140,245,255,${0.85 * tw})`;
+    ctx.fillRect(-s, -s, s * 2, s * 2);
+    ctx.restore();
+  }
+  wisp(p.x - R * 0.3, p.y - R * 0.25, R * 0.5, R * 0.14, 0.14);
+  wisp(p.x + R * 0.25, p.y + R * 0.35, R * 0.55, R * 0.12, 0.12);
+}
+
+// KORVUS PRIME, desert world: dune ridges, alloy glints, ancient plates.
+function paintDesert(p, prng, t) {
+  const R = p.r;
+  for (let i = 0; i < 6; i++) {
+    const cy = p.y + R * 1.5 - i * R * 0.28;
+    const rr = R * (1.35 - i * 0.14);
+    ctx.strokeStyle = i % 2 === 0 ? "rgba(255,220,140,0.35)" : "rgba(110,66,12,0.35)";
+    ctx.lineWidth = R * 0.05;
+    ctx.beginPath();
+    ctx.arc(p.x + R * 0.1, cy, rr, Math.PI * 1.15, Math.PI * 1.85);
+    ctx.stroke();
+  }
+  for (let i = 0; i < 5; i++) {
+    const a = prng() * Math.PI * 2;
+    const d = prng() * R * 0.55;
+    const x = p.x + Math.cos(a) * d;
+    const y = p.y + Math.sin(a) * d;
+    const ang = prng() * Math.PI;
+    const len = R * (0.12 + prng() * 0.14);
+    ctx.save();
+    ctx.shadowColor = "#ffe9a8";
+    ctx.shadowBlur = 6;
+    ctx.strokeStyle = "rgba(255,233,168,0.85)";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(x - Math.cos(ang) * len, y - Math.sin(ang) * len);
+    ctx.lineTo(x + Math.cos(ang) * len, y + Math.sin(ang) * len);
+    ctx.stroke();
+    ctx.restore();
+  }
+  for (let i = 0; i < 3; i++) {
+    const a = prng() * Math.PI * 2;
+    const d = prng() * R * 0.55;
+    crater(p.x + Math.cos(a) * d, p.y + Math.sin(a) * d, R * (0.07 + prng() * 0.07), 0.3);
+  }
+  for (let i = 0; i < 2; i++) {
+    const a = prng() * Math.PI * 2;
+    const d = prng() * R * 0.5;
+    ctx.save();
+    ctx.translate(p.x + Math.cos(a) * d, p.y + Math.sin(a) * d);
+    ctx.rotate(prng() * Math.PI);
+    ctx.fillStyle = "rgba(40,26,8,0.55)";
+    ctx.fillRect(-R * 0.14, -R * 0.05, R * 0.28, R * 0.1);
+    ctx.strokeStyle = "rgba(255,220,150,0.4)";
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(-R * 0.14, -R * 0.05, R * 0.28, R * 0.1);
+    ctx.restore();
+  }
+}
+
+// NIMBUS-9, gas giant: wavy cloud bands, the Great Storm, turbulence.
+function paintGasGiant(p, prng, t) {
+  const R = p.r;
+  const bands = ["#e6d2ff", "#b78cff", "#8a5adf", "#d9b8ff", "#7a48c8", "#c99aff"];
+  for (let k = 0; k < 6; k++) {
+    const y0 = p.y - R + (k * 2 * R) / 6;
+    const y1 = y0 + (2 * R) / 6;
+    const wob = R * 0.08;
+    ctx.fillStyle = bands[k];
+    ctx.globalAlpha = 0.55;
+    ctx.beginPath();
+    ctx.moveTo(p.x - R, y0);
+    ctx.quadraticCurveTo(p.x - R * 0.4, y0 + wob, p.x, y0);
+    ctx.quadraticCurveTo(p.x + R * 0.4, y0 - wob, p.x + R, y0);
+    ctx.lineTo(p.x + R, y1);
+    ctx.quadraticCurveTo(p.x + R * 0.4, y1 - wob, p.x, y1);
+    ctx.quadraticCurveTo(p.x - R * 0.4, y1 + wob, p.x - R, y1);
+    ctx.closePath();
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+  const sx = p.x + R * 0.32;
+  const sy = p.y + R * 0.22;
+  ctx.save();
+  ctx.translate(sx, sy);
+  ctx.rotate(-0.25);
+  ctx.fillStyle = "rgba(255,157,107,0.9)";
+  ctx.beginPath();
+  ctx.ellipse(0, 0, R * 0.32, R * 0.19, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = "rgba(255,217,176,0.8)";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.ellipse(0, 0, R * 0.24, R * 0.13, 0, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.fillStyle = "rgba(255,122,77,0.9)";
+  ctx.beginPath();
+  ctx.ellipse(0, 0, R * 0.13, R * 0.07, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+  for (let i = 0; i < 4; i++) {
+    const y0 = p.y - R * 0.6 + prng() * R * 1.2;
+    ctx.strokeStyle = "rgba(255,255,255,0.16)";
+    ctx.lineWidth = R * 0.03;
+    ctx.beginPath();
+    ctx.moveTo(p.x - R * 0.8, y0);
+    ctx.quadraticCurveTo(p.x, y0 + R * 0.1, p.x + R * 0.8, y0 - R * 0.05);
+    ctx.stroke();
+  }
+}
+
+// SELENE MINOR, ice world: fracture lines, deep crevasses, ice cap.
+function paintIce(p, prng, t) {
+  const R = p.r;
+  for (let i = 0; i < 7; i++) {
+    const a = prng() * Math.PI * 2;
+    const d = prng() * R * 0.35;
+    const x0 = p.x + Math.cos(a) * d;
+    const y0 = p.y + Math.sin(a) * d;
+    const ang = prng() * Math.PI * 2;
+    const len = R * (0.5 + prng() * 0.5);
+    const seg = 4 + Math.floor(prng() * 3);
+    const pts = jaggedPoints(prng, x0, y0, (Math.cos(ang) * len) / seg, (Math.sin(ang) * len) / seg, seg, R * 0.12);
+    ctx.strokeStyle = "rgba(223,244,255,0.55)";
+    ctx.lineWidth = 1.5;
+    strokePoints(pts);
+  }
+  for (let i = 0; i < 3; i++) {
+    const y0 = p.y - R * 0.5 + i * R * 0.45;
+    ctx.strokeStyle = "rgba(20,72,110,0.5)";
+    ctx.lineWidth = R * 0.035;
+    ctx.beginPath();
+    ctx.moveTo(p.x - R * 0.7, y0);
+    ctx.quadraticCurveTo(p.x, y0 + R * 0.15, p.x + R * 0.7, y0 - R * 0.08);
+    ctx.stroke();
+  }
+  const cap = ctx.createRadialGradient(p.x, p.y - R * 0.95, 0, p.x, p.y - R * 0.95, R * 0.5);
+  cap.addColorStop(0, "rgba(255,255,255,0.95)");
+  cap.addColorStop(0.7, "rgba(230,244,255,0.5)");
+  cap.addColorStop(1, "rgba(230,244,255,0)");
+  ctx.fillStyle = cap;
+  ctx.beginPath();
+  ctx.ellipse(p.x, p.y - R * 0.9, R * 0.75, R * 0.38, 0, 0, Math.PI * 2);
+  ctx.fill();
+  for (let i = 0; i < 8; i++) {
+    const a = prng() * Math.PI * 2;
+    const d = prng() * R * 0.6;
+    const tw = 0.4 + 0.6 * Math.sin(t * 2.6 + i * 1.9);
+    ctx.fillStyle = `rgba(255,255,255,${0.8 * tw})`;
+    ctx.beginPath();
+    ctx.arc(p.x + Math.cos(a) * d, p.y + Math.sin(a) * d, 1.6, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+// ORPHEUS, jungle world: canopy blobs, rivers, cloud wisps.
+function paintJungle(p, prng, t) {
+  const R = p.r;
+  for (let i = 0; i < 16; i++) {
+    const a = prng() * Math.PI * 2;
+    const d = prng() * R * 0.6;
+    const x = p.x + Math.cos(a) * d;
+    const y = p.y + Math.sin(a) * d;
+    const r = R * (0.1 + prng() * 0.16);
+    ctx.fillStyle = i % 2 === 0 ? "rgba(4,70,28,0.5)" : "rgba(120,230,150,0.35)";
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  for (let i = 0; i < 2; i++) {
+    const y0 = p.y - R * 0.5 + i * R * 0.5;
+    ctx.strokeStyle = "rgba(127,216,201,0.55)";
+    ctx.lineWidth = R * 0.045;
+    ctx.beginPath();
+    ctx.moveTo(p.x - R * 0.85, y0);
+    ctx.quadraticCurveTo(p.x - R * 0.2, y0 + R * 0.25, p.x + R * 0.3, y0 - R * 0.05);
+    ctx.quadraticCurveTo(p.x + R * 0.6, y0 - R * 0.2, p.x + R * 0.85, y0 + R * 0.1);
+    ctx.stroke();
+  }
+  wisp(p.x - R * 0.2, p.y - R * 0.4, R * 0.5, R * 0.13, 0.15);
+  wisp(p.x + R * 0.3, p.y + R * 0.3, R * 0.45, R * 0.12, 0.12);
+}
+
+// One half of the gas giant's ring system: "back" (far side, behind the
+// body) or "front" (near side, in front of the body).
+function drawRing(p, half) {
+  const tilt = -0.35;
+  const a0 = half === "back" ? Math.PI : 0;
+  const a1 = half === "back" ? Math.PI * 2 : Math.PI;
+  ctx.strokeStyle = "rgba(216,190,255,0.25)";
+  ctx.lineWidth = 16;
+  ctx.beginPath();
+  ctx.ellipse(p.x, p.y, p.r * 1.78, p.r * 0.46, tilt, a0, a1);
+  ctx.stroke();
+  ctx.strokeStyle = "rgba(235,220,255,0.55)";
+  ctx.lineWidth = 5;
+  ctx.beginPath();
+  ctx.ellipse(p.x, p.y, p.r * 1.62, p.r * 0.4, tilt, a0, a1);
+  ctx.stroke();
+  ctx.strokeStyle = "rgba(255,255,255,0.3)";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.ellipse(p.x, p.y, p.r * 1.35, p.r * 0.32, tilt, a0, a1);
+  ctx.stroke();
+}
+
 function drawPlanet(p, t) {
   const scanned = !!state.scanned[p.id];
-  // Atmosphere glow.
-  const glow = ctx.createRadialGradient(p.x, p.y, p.r * 0.7, p.x, p.y, p.r * 1.5);
-  glow.addColorStop(0, p.color + "44");
+  const R = p.r;
+  // Ring back half first so the body covers it.
+  if (p.ring) drawRing(p, "back");
+  // Atmosphere glow: a wide faint halo around the disc.
+  const glow = ctx.createRadialGradient(p.x, p.y, R * 0.8, p.x, p.y, R * 1.5);
+  glow.addColorStop(0, p.color + "55");
+  glow.addColorStop(0.55, p.color + "22");
   glow.addColorStop(1, "rgba(0,0,0,0)");
   ctx.fillStyle = glow;
-  ctx.fillRect(p.x - p.r * 1.6, p.y - p.r * 1.6, p.r * 3.2, p.r * 3.2);
-  // Body.
-  const g = ctx.createRadialGradient(p.x - p.r * 0.35, p.y - p.r * 0.35, p.r * 0.1, p.x, p.y, p.r);
-  g.addColorStop(0, p.color);
+  ctx.fillRect(p.x - R * 1.6, p.y - R * 1.6, R * 3.2, R * 3.2);
+  // Body: lit toward the upper-left, dark toward the lower-right.
+  const g = ctx.createRadialGradient(p.x - R * 0.5, p.y - R * 0.5, R * 0.08, p.x, p.y, R * 1.02);
+  g.addColorStop(0, shade(p.color, 0.35));
+  g.addColorStop(0.45, p.color);
   g.addColorStop(1, p.dark);
   ctx.fillStyle = g;
   ctx.beginPath();
-  ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+  ctx.arc(p.x, p.y, R, 0, Math.PI * 2);
   ctx.fill();
-  // Surface patches (seeded, fixed per planet).
+  // Surface detail, clipped to the disc.
   const prng = mulberry32(p.x * 7 + p.y * 13);
-  ctx.fillStyle = "rgba(0,0,0,0.18)";
-  for (let i = 0; i < 7; i++) {
-    const a = prng() * Math.PI * 2;
-    const d = prng() * p.r * 0.55;
-    ctx.beginPath();
-    ctx.arc(p.x + Math.cos(a) * d, p.y + Math.sin(a) * d, p.r * (0.12 + prng() * 0.16), 0, Math.PI * 2);
-    ctx.fill();
-  }
-  // Ring for the gas giant.
-  if (p.ring) {
-    ctx.strokeStyle = "rgba(220,200,255,0.55)";
-    ctx.lineWidth = 10;
-    ctx.beginPath();
-    ctx.ellipse(p.x, p.y, p.r * 1.7, p.r * 0.42, -0.35, 0, Math.PI * 2);
-    ctx.stroke();
-  }
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, R, 0, Math.PI * 2);
+  ctx.clip();
+  if (p.id === "veskar") paintEmber(p, prng, t);
+  else if (p.id === "thalea") paintOcean(p, prng, t);
+  else if (p.id === "korvus") paintDesert(p, prng, t);
+  else if (p.id === "nimbus") paintGasGiant(p, prng, t);
+  else if (p.id === "selene") paintIce(p, prng, t);
+  else if (p.id === "orpheus") paintJungle(p, prng, t);
+  // Day/night terminator: the lower-right side falls into shadow.
+  const term = ctx.createLinearGradient(p.x - R, p.y - R, p.x + R, p.y + R);
+  term.addColorStop(0, "rgba(2,4,16,0)");
+  term.addColorStop(0.55, "rgba(2,4,16,0.05)");
+  term.addColorStop(1, "rgba(2,4,16,0.5)");
+  ctx.fillStyle = term;
+  ctx.fillRect(p.x - R, p.y - R, R * 2, R * 2);
+  ctx.restore();
+  // Lit rim: a thin bright arc on the upper-left edge.
+  ctx.strokeStyle = "rgba(255,255,255,0.35)";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, R - 1, Math.PI * 0.75, Math.PI * 1.5);
+  ctx.stroke();
+  // Ring front half passes in front of the body.
+  if (p.ring) drawRing(p, "front");
   // Scan ring while in progress.
   if (state.scanTarget === p) {
     ctx.strokeStyle = "#4dc3ff";
